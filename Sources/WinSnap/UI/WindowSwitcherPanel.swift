@@ -18,12 +18,15 @@ private struct WindowSwitcherContentView: View {
     private let cardWidth: CGFloat = 216
     private let previewHeight: CGFloat = 132
 
-    private var columnsCount: Int {
-        min(max(state.windows.count, 1), 4)
+    private var maxPanelWidth: CGFloat {
+        let screenWidth = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.width ?? 1440
+        return min(screenWidth * 0.88, 1280)
     }
 
-    private var columns: [GridItem] {
-        Array(repeating: GridItem(.fixed(cardWidth), spacing: 12), count: columnsCount)
+    private var idealContentWidth: CGFloat {
+        let count = max(state.windows.count, 1)
+        let cardsTotal = CGFloat(count) * cardWidth + CGFloat(max(count - 1, 0)) * 12 + 8
+        return min(max(cardsTotal, 340), maxPanelWidth - 36)
     }
 
     var body: some View {
@@ -56,22 +59,31 @@ private struct WindowSwitcherContentView: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 340, height: 100)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(Array(state.windows.enumerated()), id: \.element.id) { index, item in
-                            windows11Card(
-                                item: item,
-                                thumbnail: state.thumbnails[item.id],
-                                isSelected: index == state.selectedIndex
-                            )
-                            .onTapGesture {
-                                onSelect(item)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        LazyHStack(spacing: 12) {
+                            ForEach(Array(state.windows.enumerated()), id: \.element.id) { index, item in
+                                windows11Card(
+                                    item: item,
+                                    thumbnail: state.thumbnails[item.id],
+                                    isSelected: index == state.selectedIndex
+                                )
+                                .id(item.id)
+                                .onTapGesture {
+                                    onSelect(item)
+                                }
                             }
                         }
+                        .padding(4)
                     }
-                    .padding(4)
+                    .frame(width: idealContentWidth, height: previewHeight + 56)
+                    .onAppear {
+                        scrollToSelected(proxy: proxy, animated: false)
+                    }
+                    .onChange(of: state.selectedIndex) { _, _ in
+                        scrollToSelected(proxy: proxy, animated: true)
+                    }
                 }
-                .frame(maxHeight: 420)
             }
 
             HStack {
@@ -92,6 +104,18 @@ private struct WindowSwitcherContentView: View {
                 .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.42), radius: 28, y: 12)
+    }
+
+    private func scrollToSelected(proxy: ScrollViewProxy, animated: Bool) {
+        guard state.windows.indices.contains(state.selectedIndex) else { return }
+        let targetID = state.windows[state.selectedIndex].id
+        if animated {
+            withAnimation(.easeOut(duration: 0.14)) {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(targetID, anchor: .center)
+        }
     }
 
     private func windows11Card(item: SwitcherWindowItem, thumbnail: NSImage?, isSelected: Bool) -> some View {
@@ -290,9 +314,10 @@ final class WindowSwitcherController {
 
         let hosting = NSHostingView(rootView: contentView)
         let fittingSize = hosting.fittingSize
+        let screenWidth = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.width ?? 1440
         let size = CGSize(
-            width: max(360, min(fittingSize.width, 960)),
-            height: max(180, min(fittingSize.height, 520))
+            width: max(360, min(fittingSize.width, screenWidth * 0.92)),
+            height: max(180, min(fittingSize.height, 280))
         )
 
         let p = ensurePanel()
