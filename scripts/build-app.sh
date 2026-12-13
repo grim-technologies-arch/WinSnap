@@ -25,6 +25,13 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
+# Generate AppIcon.icns for Finder, Applications, Spotlight, and Taskbar/Switcher
+ICONSET_DIR="$ROOT_DIR/build/AppIcon.iconset"
+rm -rf "$ICONSET_DIR"
+swift "$ROOT_DIR/scripts/generate-icon.swift" "$ICONSET_DIR"
+iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+rm -rf "$ICONSET_DIR"
+
 cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +41,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>WinSnap</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.winsnap.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -96,3 +105,13 @@ fi
 
 echo "Done! App bundle ready at:"
 echo "  $BUNDLE_DIR"
+
+if [[ "${1:-}" == "--install" ]]; then
+  INSTALL_PATH="/Applications/${APP_NAME}.app"
+  echo "Installing to $INSTALL_PATH..."
+  pkill -x "$APP_NAME" 2>/dev/null || true
+  sleep 0.3
+  rm -rf "$INSTALL_PATH"
+  cp -R "$BUNDLE_DIR" "$INSTALL_PATH"
+  open "$INSTALL_PATH"
+fi
