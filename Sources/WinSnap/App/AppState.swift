@@ -108,6 +108,7 @@ final class AppState: ObservableObject {
     @Published var isMonitorRunning: Bool = false
 
     let clipboardManager = ClipboardManager()
+    let updateManager = UpdateManager()
 
     private let windowController = WindowController()
     private let tilingManager = SystemTilingManager()
@@ -247,6 +248,7 @@ final class AppState: ObservableObject {
         applyEnabledState()
         startPermissionPollingIfNeeded()
         observeSystemWake()
+        updateManager.startScheduledChecks()
     }
 
     private func observeSystemWake() {
@@ -323,6 +325,7 @@ final class AppState: ObservableObject {
     func shutdownAndRestoreMacOS() {
         permissionTimer?.invalidate()
         permissionTimer = nil
+        updateManager.stopScheduledChecks()
         hotKeyManager.unregisterAll()
         dragMonitor?.stop()
         inputInterceptor?.stop()

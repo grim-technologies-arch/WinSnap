@@ -3,7 +3,13 @@ import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var updateManager: UpdateManager
     @Environment(\.openWindow) private var openWindow
+
+    init(appState: AppState) {
+        self.appState = appState
+        self.updateManager = appState.updateManager
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -54,6 +60,33 @@ struct MenuBarView: View {
                         .controlSize(.small)
                         .help("Clears old cached permissions if WinSnap was already toggled on")
                     }
+                }
+            }
+
+            if case let .available(sha, message) = updateManager.status {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Update Available (\(String(sha.prefix(7))))", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Button("Install & Relaunch") {
+                        updateManager.installUpdateAndRelaunch()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            } else if case let .installing(progress) = updateManager.status {
+                Divider()
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(progress)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 

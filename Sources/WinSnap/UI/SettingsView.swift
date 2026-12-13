@@ -2,6 +2,12 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var updateManager: UpdateManager
+
+    init(appState: AppState) {
+        self.appState = appState
+        self.updateManager = appState.updateManager
+    }
 
     var body: some View {
         TabView {
@@ -67,8 +73,61 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Section("Updates") {
+                Toggle("Automatically check for updates", isOn: $updateManager.autoCheckForUpdates)
+                Toggle("Automatically install updates in background", isOn: $updateManager.autoInstallUpdates)
+                    .disabled(!updateManager.autoCheckForUpdates)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Build: \(updateManager.shortCurrentCommit)")
+                            .font(.subheadline)
+                        Text(updateStatusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    switch updateManager.status {
+                    case .checking:
+                        ProgressView()
+                            .controlSize(.small)
+                    case .installing:
+                        ProgressView()
+                            .controlSize(.small)
+                    case .available:
+                        Button("Install & Relaunch") {
+                            updateManager.installUpdateAndRelaunch()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    default:
+                        Button("Check for Updates") {
+                            updateManager.checkForUpdates(userInitiated: true)
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    private var updateStatusText: String {
+        switch updateManager.status {
+        case .idle:
+            return "Ready to check GitHub for updates"
+        case .checking:
+            return "Checking GitHub..."
+        case .upToDate:
+            return "WinSnap is up to date"
+        case .available(let sha, let msg):
+            return "Update \(String(sha.prefix(7))): \(msg)"
+        case .installing(let msg):
+            return msg
+        case .error(let msg):
+            return msg
+        }
     }
 
     private var snappingTab: some View {
