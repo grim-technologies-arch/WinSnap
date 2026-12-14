@@ -18,25 +18,24 @@ struct SwitcherWindowItem: Identifiable, Equatable {
     }
 }
 
-/// Enumerates individual user windows across all running apps (Windows-style per-window list),
-/// including minimized windows, and focuses/raises or closes specific windows via Accessibility.
+/// Enumerates individual user windows across all running apps and all Spaces
+/// (including minimized windows and windows behind fullscreen Spaces),
+/// deduplicates Chromium/Brave fullscreen overlay pairs, and focuses/raises via Accessibility.
 enum WindowEnumerator {
     static func listOpenWindows() -> [SwitcherWindowItem] {
         let myPID = ProcessInfo.processInfo.processIdentifier
 
-        // 1. On-screen windows in front-to-back z-order
-        let onScreenList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
-        var results: [SwitcherWindowItem] = []
-        var seenIDs = Set<CGWindowID>()
-
-        for info in onScreenList {
-            if let item = makeItem(from: info, myPID: myPID, isMinimized: false), !seenIDs.contains(item.id) {
-                seenIDs.insert(item.id)
-                results.append(item)
-            }
+        // 1. Collect real standard/dialog AX windows per running regular app
+        //    (filters out hidden macOS/Chromium helper windows & duplicate overlay surfaces).
+        struct AXWinMeta {
+            let pid: pid_t
+            let appName: String
+            let title: String
+            let icon: NSImage
+            let isMinimized: Bool
         }
 
-        // 2. Minimized windows via Accessibility on running regular apps
+        var axByWindowID: [CGWindowID: AXWinMeta] = [:]
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != myPID {
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
             var windowsVal: AnyObject?
@@ -45,78 +44,120 @@ enum WindowEnumerator {
                 continue
             }
 
+            let appName = app.localizedName ?? "App"
+            let icon = app.icon ?? NSWorkspace.shared.icon(for: .application)
+
             for axWin in axWindows {
-                var minVal: AnyObject?
-                let isMin = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minVal) == .success) && ((minVal as? Bool) == true)
-                guard isMin,
-                      let winID = WindowController.windowID(of: axWin),
-                      !seenIDs.contains(winID) else {
+                guard let winID = WindowController.windowID(of: axWin) else { continue }
+
+                var subroleVal: AnyObject?
+                if AXUIElementCopyAttributeValue(axWin, kAXSubroleAttribute as CFString, &subroleVal) == .success,
+                   let subrole = subroleVal as? String,
+                   subrole != (kAXStandardWindowSubrole as String) && subrole != (kAXDialogSubrole as String) {
                     continue
                 }
+
+                var minVal: AnyObject?
+                let isMin = (AXUIElementCopyAttributeValue(axWin, kAXMinimizedAttribute as CFString, &minVal) == .success) && ((minVal as? Bool) == true)
 
                 var titleVal: AnyObject?
                 AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleVal)
                 let rawTitle = (titleVal as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let appName = app.localizedName ?? "App"
                 let title = rawTitle.isEmpty ? appName : rawTitle
-                let icon = app.icon ?? NSWorkspace.shared.icon(for: .application)
 
-                seenIDs.insert(winID)
-                results.append(
-                    SwitcherWindowItem(
-                        id: winID,
-                        pid: app.processIdentifier,
-                        appName: appName,
-                        windowTitle: title,
-                        appIcon: icon,
-                        bounds: .zero,
-                        isMinimized: true
-                    )
+                axByWindowID[winID] = AXWinMeta(
+                    pid: app.processIdentifier,
+                    appName: appName,
+                    title: title,
+                    icon: icon,
+                    isMinimized: isMin
                 )
             }
         }
 
-        return results
-    }
+        // 2. Get z-order across ALL Spaces (.optionAll) + which windows are currently on-screen
+        let onScreenList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+        let onScreenIDs = Set(onScreenList.compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
 
-    private static func makeItem(from info: [String: Any], myPID: pid_t, isMinimized: Bool) -> SwitcherWindowItem? {
-        guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-              pid != myPID,
-              let layer = info[kCGWindowLayer as String] as? Int,
-              layer == 0,
-              let windowID = info[kCGWindowNumber as String] as? CGWindowID else {
-            return nil
+        let allList = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+
+        var onScreenItems: [SwitcherWindowItem] = []
+        var otherSpaceItems: [SwitcherWindowItem] = []
+        var minimizedItems: [SwitcherWindowItem] = []
+        var seenIDs = Set<CGWindowID>()
+        // Deduplicate Chromium/Brave fullscreen video overlay + underlying browser window pairs
+        var seenFullscreenTitlePerPID = Set<String>()
+
+        for info in allList {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != myPID,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0,
+                  let windowID = info[kCGWindowNumber as String] as? CGWindowID,
+                  !seenIDs.contains(windowID),
+                  let meta = axByWindowID[windowID] else {
+                continue
+            }
+
+            let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] ?? [:]
+            let bounds = CGRect(
+                x: boundsDict["X"] ?? 0,
+                y: boundsDict["Y"] ?? 0,
+                width: boundsDict["Width"] ?? 0,
+                height: boundsDict["Height"] ?? 0
+            )
+
+            if !meta.isMinimized && (bounds.width < 100 || bounds.height < 60) {
+                continue
+            }
+
+            let cgTitle = (info[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let finalTitle = cgTitle.isEmpty ? meta.title : cgTitle
+
+            // Deduplicate fullscreen overlay pairs (same pid + same title + fullscreen-sized bounds)
+            let dedupKey = "\(pid)::\(finalTitle)::\(Int(bounds.width))x\(Int(bounds.height))"
+            if !meta.isMinimized && seenFullscreenTitlePerPID.contains(dedupKey) {
+                continue
+            }
+            seenFullscreenTitlePerPID.insert(dedupKey)
+            seenIDs.insert(windowID)
+
+            let item = SwitcherWindowItem(
+                id: windowID,
+                pid: pid,
+                appName: meta.appName,
+                windowTitle: finalTitle,
+                appIcon: meta.icon,
+                bounds: bounds,
+                isMinimized: meta.isMinimized
+            )
+
+            if meta.isMinimized {
+                minimizedItems.append(item)
+            } else if onScreenIDs.contains(windowID) {
+                onScreenItems.append(item)
+            } else {
+                otherSpaceItems.append(item)
+            }
         }
 
-        let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] ?? [:]
-        let bounds = CGRect(
-            x: boundsDict["X"] ?? 0,
-            y: boundsDict["Y"] ?? 0,
-            width: boundsDict["Width"] ?? 0,
-            height: boundsDict["Height"] ?? 0
-        )
-        // Skip tiny helper / status windows
-        guard bounds.width >= 100, bounds.height >= 60 else { return nil }
-
-        guard let app = NSRunningApplication(processIdentifier: pid),
-              app.activationPolicy == .regular else {
-            return nil
+        // 3. Catch any remaining minimized AX windows not present in CGWindowList
+        for (winID, meta) in axByWindowID where meta.isMinimized && !seenIDs.contains(winID) {
+            seenIDs.insert(winID)
+            minimizedItems.append(
+                SwitcherWindowItem(
+                    id: winID,
+                    pid: meta.pid,
+                    appName: meta.appName,
+                    windowTitle: meta.title,
+                    appIcon: meta.icon,
+                    bounds: .zero,
+                    isMinimized: true
+                )
+            )
         }
 
-        let appName = app.localizedName ?? (info[kCGWindowOwnerName as String] as? String) ?? "App"
-        let rawTitle = (info[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let title = rawTitle.isEmpty ? appName : rawTitle
-        let icon = app.icon ?? NSWorkspace.shared.icon(for: .application)
-
-        return SwitcherWindowItem(
-            id: windowID,
-            pid: pid,
-            appName: appName,
-            windowTitle: title,
-            appIcon: icon,
-            bounds: bounds,
-            isMinimized: isMinimized
-        )
+        return onScreenItems + otherSpaceItems + minimizedItems
     }
 
     static func hasScreenRecordingPermission() -> Bool {
