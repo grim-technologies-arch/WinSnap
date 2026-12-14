@@ -352,7 +352,7 @@ final class WindowSwitcherController {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
-        p.level = .statusBar
+        p.level = .screenSaver
         p.hidesOnDeactivate = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         self.panel = p

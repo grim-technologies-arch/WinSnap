@@ -94,8 +94,12 @@ enum WindowEnumerator {
                   let layer = info[kCGWindowLayer as String] as? Int,
                   layer == 0,
                   let windowID = info[kCGWindowNumber as String] as? CGWindowID,
-                  !seenIDs.contains(windowID),
-                  let meta = axByWindowID[windowID] else {
+                  !seenIDs.contains(windowID) else {
+                continue
+            }
+
+            // Skip completely invisible windows
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
                 continue
             }
 
@@ -107,16 +111,45 @@ enum WindowEnumerator {
                 height: boundsDict["Height"] ?? 0
             )
 
-            if !meta.isMinimized && (bounds.width < 100 || bounds.height < 60) {
+            let meta = axByWindowID[windowID]
+            let isMinimized = meta?.isMinimized ?? false
+
+            if !isMinimized && (bounds.width < 100 || bounds.height < 60) {
                 continue
             }
 
-            let cgTitle = (info[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let finalTitle = cgTitle.isEmpty ? meta.title : cgTitle
+            // Note: kAXWindowsAttribute only returns windows on the CURRENT Space,
+            // so for windows on OTHER Spaces (when user is in Fullscreen), meta is nil
+            // and we fall back to NSRunningApplication + CGWindowList metadata.
+            let appName: String
+            let appIcon: NSImage
+            let fallbackTitle: String
 
-            // Deduplicate fullscreen overlay pairs (same pid + same title + fullscreen-sized bounds)
+            if let meta = meta {
+                appName = meta.appName
+                appIcon = meta.icon
+                fallbackTitle = meta.title
+            } else {
+                guard let app = NSRunningApplication(processIdentifier: pid),
+                      app.activationPolicy == .regular else {
+                    continue
+                }
+                appName = app.localizedName ?? (info[kCGWindowOwnerName as String] as? String) ?? "App"
+                appIcon = app.icon ?? NSWorkspace.shared.icon(for: .application)
+                fallbackTitle = appName
+            }
+
+            let cgTitle = (info[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let finalTitle = cgTitle.isEmpty ? fallbackTitle : cgTitle
+
+            // Skip untitled Chromium/Electron off-screen helper windows when not in AX
+            if meta == nil && cgTitle.isEmpty && !onScreenIDs.contains(windowID) {
+                continue
+            }
+
+            // Deduplicate fullscreen overlay pairs (same pid + same title + same bounds)
             let dedupKey = "\(pid)::\(finalTitle)::\(Int(bounds.width))x\(Int(bounds.height))"
-            if !meta.isMinimized && seenFullscreenTitlePerPID.contains(dedupKey) {
+            if !isMinimized && seenFullscreenTitlePerPID.contains(dedupKey) {
                 continue
             }
             seenFullscreenTitlePerPID.insert(dedupKey)
@@ -125,14 +158,14 @@ enum WindowEnumerator {
             let item = SwitcherWindowItem(
                 id: windowID,
                 pid: pid,
-                appName: meta.appName,
+                appName: appName,
                 windowTitle: finalTitle,
-                appIcon: meta.icon,
+                appIcon: appIcon,
                 bounds: bounds,
-                isMinimized: meta.isMinimized
+                isMinimized: isMinimized
             )
 
-            if meta.isMinimized {
+            if isMinimized {
                 minimizedItems.append(item)
             } else if onScreenIDs.contains(windowID) {
                 onScreenItems.append(item)
@@ -229,22 +262,30 @@ enum WindowEnumerator {
     static func focusWindow(_ item: SwitcherWindowItem) {
         guard let app = NSRunningApplication(processIdentifier: item.pid) else { return }
 
-        let appElement = AXUIElementCreateApplication(item.pid)
-        var windowsValue: AnyObject?
-        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-           let axWindows = windowsValue as? [AXUIElement] {
-            for axWin in axWindows {
-                if let winID = WindowController.windowID(of: axWin), winID == item.id {
-                    // Unminimize if needed
-                    AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                    AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-                    AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    break
+        // Activate first so macOS switches Spaces if the target window is on another Space
+        app.activate()
+
+        let raiseTarget = {
+            let appElement = AXUIElementCreateApplication(item.pid)
+            var windowsValue: AnyObject?
+            if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsValue) == .success,
+               let axWindows = windowsValue as? [AXUIElement] {
+                for axWin in axWindows {
+                    if let winID = WindowController.windowID(of: axWin), winID == item.id {
+                        AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                        AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                        break
+                    }
                 }
             }
         }
 
-        app.activate()
+        raiseTarget()
+        // Re-raise after Space transition completes so multi-window apps focus the exact chosen window
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            raiseTarget()
+        }
     }
 
     static func closeWindow(_ item: SwitcherWindowItem) {
